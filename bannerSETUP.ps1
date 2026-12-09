@@ -594,18 +594,14 @@ $utils = @(
     @{ Key = '1'; Name = 'System Informer (Process Hacker)'; Id = 'WinsiderSS.SystemInformer'
        Exe = 'SystemInformer.exe'; Reg = 'System Informer*'
        Paths = @("$env:ProgramFiles\SystemInformer\SystemInformer.exe") },
-    @{ Key = '2'; Name = 'LibreHardwareMonitor'; Id = 'LibreHardwareMonitor.LibreHardwareMonitor'
-       Exe = 'LibreHardwareMonitor.exe'; Reg = 'LibreHardwareMonitor*'; Paths = @() },
-    @{ Key = '3'; Name = 'Autoruns (Sysinternals)'; Id = 'Microsoft.Sysinternals.Autoruns'
-       Exe = 'Autoruns.exe'; Reg = 'Autoruns*'; Paths = @() },
     # --- tools from your own repo: fill in File (or Url) and Sha256 ---
-    @{ Key = '4'; Name = 'AnVir Task Manager'; File = 'Anvir.zip'; Url = ''
+    @{ Key = '2'; Name = 'AnVir Task Manager'; File = 'Anvir.zip'; Url = ''
        Sha256 = 'F59DE4BF8C093C999BF40DA956F87C7914C5E84F0D8108CC46F4976311ED292D'; Kind = 'portable'; Args = ''
        Exe = 'Anvir.exe'; Reg = 'AnVir*'; Paths = @("$toolsDir\AnVir Task Manager\*") },
-    @{ Key = '5'; Name = 'Simple Unlocker'; File = 'SU.zip'; Url = ''
+    @{ Key = '3'; Name = 'Simple Unlocker'; File = 'SU.zip'; Url = ''
        Sha256 = 'FFCF3C4074FDFC137939DF51B29C788A584871B54436A691B6C4BFB1E566BDEF'; Kind = 'portable'; Args = ''
        Exe = 'SU.exe'; Reg = ''; Paths = @("$toolsDir\Simple Unlocker\*") },
-    @{ Key = '6'; Name = 'Recovery Kit'; File = 'RecoveryKit.zip'; Url = ''
+    @{ Key = '4'; Name = 'Recovery Kit'; File = 'RecoveryKit.zip'; Url = ''
        Sha256 = 'CC0050962B6E0D03201A44A789CC06AE0336A565EF4BA019034FC13618E49857'; Kind = 'portable'; Args = ''
        Exe = 'RecoveryKit.exe'; Reg = ''; Paths = @("$toolsDir\Recovery Kit\*") }
 )
@@ -688,64 +684,30 @@ function Test-AppInstalled {
     return $null
 }
 
-# quick check of one section, with progress on screen and in the log
-function Invoke-SectionScan {
-    param([string]$Section)
-    $items = @($sections[$Section].Items)
-    Write-Host ""
-    Write-Host ("Checking which " + $sections[$Section].Title + " are already installed...") -ForegroundColor DarkGray
-    foreach ($a in $items) {
-        Write-Host ("  " + $a.Name + " ... ") -NoNewline -ForegroundColor DarkGray
-        $where = Test-AppInstalled $a
-        if ($where) {
-            $installed[$a.Name] = $where
-            Write-Host "installed" -ForegroundColor Green
-            Write-Log ('FOUND  ' + $a.Name + '  ' + $where)
-        }
-        else {
-            Write-Host "not found" -ForegroundColor DarkGray
-            Write-Log ('MISSING ' + $a.Name)
-        }
-    }
-    if ($deepScanOnStart) {
-        Invoke-DeepScan $items
-        Wait-AnyKey
-    }
-}
-
-# Deep scan: walks every local fixed drive and looks for the exe files of the items
-# that were not found yet (only items with an Exe name). A small compiled helper is
-# used, so it is much faster than Get-ChildItem -Recurse. Folders without access
-# are skipped.
-function Invoke-DeepScan {
-    param($Items)
-    Write-Host ""
-    Write-Host "=== Deep scan of all local drives ===" -ForegroundColor Cyan
-    $todo = @($Items | Where-Object { $_.Exe -and -not $installed[$_.Name] })
-    if ($todo.Count -eq 0) {
-        Write-Host "Nothing left to look for in this section." -ForegroundColor Yellow
-        return
-    }
-    Write-Log ('DEEPSCAN start: ' + (($todo | ForEach-Object { $_.Name }) -join ', '))
-    if (-not ('AppFinder' -as [type])) {
-        Add-Type -TypeDefinition @'
+# Small compiled helper that looks for files by name (much faster than Get-ChildItem
+# -Recurse). Folders without access are skipped. maxDepth 0 = no depth limit.
+function Initialize-AppFinder {
+    if ('AppFinder' -as [type]) { return }
+    Add-Type -TypeDefinition @'
 using System;
 using System.Collections.Generic;
 using System.IO;
 
 public static class AppFinder
 {
-    public static Dictionary<string, string> Find(string root, string[] names)
+    public static Dictionary<string, string> Find(string root, string[] names, int maxDepth, bool skipAppData)
     {
         var wanted = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
         foreach (string n in names) { wanted[n] = true; }
         var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         var skipRoot = Path.Combine(root, "Windows");
-        var stack = new Stack<string>();
-        stack.Push(root);
+        var stack = new Stack<KeyValuePair<string, int>>();
+        stack.Push(new KeyValuePair<string, int>(root, 0));
         while (stack.Count > 0 && result.Count < wanted.Count)
         {
-            string dir = stack.Pop();
+            var cur = stack.Pop();
+            string dir = cur.Key;
+            int depth = cur.Value;
             try
             {
                 foreach (string f in Directory.GetFiles(dir))
@@ -755,6 +717,7 @@ public static class AppFinder
                 }
             }
             catch { }
+            if (maxDepth > 0 && depth >= maxDepth) { continue; }
             try
             {
                 foreach (string d in Directory.GetDirectories(dir))
@@ -766,8 +729,12 @@ public static class AppFinder
                     catch { continue; }
                     string leaf = Path.GetFileName(d);
                     if (leaf == "$Recycle.Bin" || leaf == "System Volume Information") { continue; }
+                    if (leaf == "node_modules") { continue; }
+                    // Git / MSYS / Cygwin keep their own su.exe in a "usr" folder
+                    if (string.Equals(leaf, "usr", StringComparison.OrdinalIgnoreCase)) { continue; }
+                    if (skipAppData && string.Equals(leaf, "AppData", StringComparison.OrdinalIgnoreCase)) { continue; }
                     if (string.Equals(d, skipRoot, StringComparison.OrdinalIgnoreCase)) { continue; }
-                    stack.Push(d);
+                    stack.Push(new KeyValuePair<string, int>(d, depth + 1));
                 }
             }
             catch { }
@@ -776,13 +743,101 @@ public static class AppFinder
     }
 }
 '@
+}
+
+# Shallow search for the exe files of the given items: Desktop, Downloads, Documents,
+# the Tools folder, Program Files and the top levels of every local drive.
+# Returns a hashtable  exe name -> full path.
+function Find-ExeShallow {
+    param($Items)
+    Initialize-AppFinder
+    $roots = @()
+    $roots += @{ Path = [Environment]::GetFolderPath('Desktop');     Depth = 5 }
+    $roots += @{ Path = (Join-Path $env:USERPROFILE 'Downloads');    Depth = 5 }
+    $roots += @{ Path = [Environment]::GetFolderPath('MyDocuments'); Depth = 5 }
+    $roots += @{ Path = $toolsDir;                                   Depth = 5 }
+    $roots += @{ Path = $env:ProgramFiles;                           Depth = 4 }
+    $roots += @{ Path = ${env:ProgramFiles(x86)};                    Depth = 4 }
+    $drives = @([System.IO.DriveInfo]::GetDrives() | Where-Object { $_.DriveType -eq 'Fixed' -and $_.IsReady })
+    foreach ($d in $drives) { $roots += @{ Path = $d.RootDirectory.FullName; Depth = 3 } }
+
+    $result = @{}
+    foreach ($r in $roots) {
+        if (-not $r.Path -or -not (Test-Path -Path $r.Path)) { continue }
+        $names = @($Items | Where-Object { -not $result.ContainsKey($_.Exe) } | ForEach-Object { $_.Exe })
+        if ($names.Count -eq 0) { break }
+        $f = [AppFinder]::Find($r.Path, [string[]]$names, $r.Depth, $true)
+        foreach ($k in $f.Keys) { $result[$k] = $f[$k] }
     }
+    return $result
+}
+
+# quick check of one section, with progress on screen and in the log
+function Invoke-SectionScan {
+    param([string]$Section)
+    $items = @($sections[$Section].Items)
+    Write-Host ""
+    Write-Host ("Checking which " + $sections[$Section].Title + " are already installed...") -ForegroundColor DarkGray
+    $pending = @()
+    foreach ($a in $items) {
+        Write-Host ("  " + $a.Name + " ... ") -NoNewline -ForegroundColor DarkGray
+        $where = Test-AppInstalled $a
+        if ($where) {
+            $installed[$a.Name] = $where
+            Write-Host "installed" -ForegroundColor Green
+            Write-Log ('FOUND  ' + $a.Name + '  ' + $where)
+        }
+        else {
+            Write-Host "-" -ForegroundColor DarkGray
+            $pending += $a
+        }
+    }
+
+    # second step: look for the exe files of the rest in the usual folders and on every drive
+    $search = @($pending | Where-Object { $_.Exe })
+    if ($search.Count -gt 0) {
+        Write-Host ("Looking for " + (($search | ForEach-Object { $_.Exe }) -join ', ') + " in your folders and drives...") -ForegroundColor DarkGray
+        $found = Find-ExeShallow $search
+        foreach ($a in $search) {
+            if ($found.ContainsKey($a.Exe)) {
+                $installed[$a.Name] = $found[$a.Exe]
+                Write-Host ("  " + $a.Name + " found: " + $found[$a.Exe]) -ForegroundColor Green
+                Write-Log ('FOUND  ' + $a.Name + '  ' + $found[$a.Exe] + '  (folder search)')
+            }
+        }
+    }
+    foreach ($a in $pending) {
+        if (-not $installed[$a.Name]) {
+            Write-Host ("  " + $a.Name + ": not found") -ForegroundColor DarkGray
+            Write-Log ('MISSING ' + $a.Name)
+        }
+    }
+
+    if ($deepScanOnStart) {
+        Invoke-DeepScan $items
+        Wait-AnyKey
+    }
+}
+
+# Deep scan: walks every local fixed drive completely and looks for the exe files of
+# the items that were not found yet (only items with an Exe name).
+function Invoke-DeepScan {
+    param($Items)
+    Write-Host ""
+    Write-Host "=== Deep scan of all local drives ===" -ForegroundColor Cyan
+    $todo = @($Items | Where-Object { $_.Exe -and -not $installed[$_.Name] })
+    if ($todo.Count -eq 0) {
+        Write-Host "Nothing left to look for in this section." -ForegroundColor Yellow
+        return
+    }
+    Write-Log ('DEEPSCAN start: ' + (($todo | ForEach-Object { $_.Name }) -join ', '))
+    Initialize-AppFinder
     $drives = @([System.IO.DriveInfo]::GetDrives() | Where-Object { $_.DriveType -eq 'Fixed' -and $_.IsReady })
     foreach ($d in $drives) {
         $names = @($todo | Where-Object { -not $installed[$_.Name] } | ForEach-Object { $_.Exe })
         if ($names.Count -eq 0) { break }
         Write-Host ("Scanning " + $d.Name + "  (looking for: " + ($names -join ', ') + ") ...") -ForegroundColor DarkGray
-        $found = [AppFinder]::Find($d.RootDirectory.FullName, [string[]]$names)
+        $found = [AppFinder]::Find($d.RootDirectory.FullName, [string[]]$names, 0, $false)
         foreach ($a in $todo) {
             if ($found.ContainsKey($a.Exe)) {
                 $installed[$a.Name] = $found[$a.Exe]
